@@ -1,13 +1,14 @@
 # tman
 
-给 Agent 用的任务台账，附带一个桌面查看器。
+给 Agent 用的任务台账，附带一个桌面查看器和一个 MCP 服务器。
 
-Agent 在命令行里登记任务、流转状态、写进度备注；人和别的 Agent 随时能查到什么在做、什么卡住了、什么被打断了。所有数据在一个 SQLite 文件里，多个 Agent 同时读写是安全的。
+Agent 从命令行或通过 MCP 登记任务、流转状态、写进度备注；人和别的 Agent 随时能查到什么在做、什么卡住了、什么被打断了。所有数据在一个 SQLite 文件里，多个 Agent 同时读写是安全的。
 
 - **来龙去脉可查**：每次改动都记一条历史（谁、何时、改了什么），`tman log ID` 是一个任务的完整经过，适合 Agent 之间交接。
 - **项目**：每个任务属于一个项目；一个项目可以挂多个目录：相关的几个仓库、worktree、资源目录。
 - **中断检测**：`doing` 任务的工作目录长时间没有文件改动，就自动标成 `break`；目录重新有改动再自动恢复。
 - **机器友好**：所有命令支持 `--json`，`tman add` 只打印新任务的 id，`tman guide` 是给 Agent 看的速查协议。
+- **MCP**：`tman mcp` 把常用命令变成工具，接进 ZCode 这类支持 MCP 的客户端。
 
 ## 安装
 
@@ -17,7 +18,7 @@ Agent 在命令行里登记任务、流转状态、写进度备注；人和别�
 git clone https://github.com/Edurle/tman.git
 cd tman
 sudo apt install build-essential pkg-config libxkbcommon-dev libxkbcommon-x11-dev   # Ubuntu / Debian
-cargo install --path .          # 装到 ~/.cargo/bin/tman
+cargo install --path . --force  # 装到 ~/.cargo/bin/tman；重装也要带上 --force
 ```
 
 其他发行版装对应的 C 工具链和 xkbcommon 开发包。桌面查看器需要图形会话（Wayland 或 X11）。
@@ -147,6 +148,7 @@ tman scan --after 30m          # 这一轮用 30 分钟阈值
 | `delete` / `restore` | 软删除（级联子任务）与恢复 |
 | `gui` | 桌面查看器：`--all-projects`、`--select ID` |
 | `path` | 数据库路径、当前项目、新任务会盯的目录 |
+| `mcp` | 作为 MCP 服务器运行（stdio），把常用命令提供给 ZCode 等客户端 |
 | `guide` | 给 Agent 的速查协议 |
 
 ## 给 Agent 的约定
@@ -165,7 +167,63 @@ tman guide                                         # 完整的速查协议，零
 - **交接**：接手别的 Agent 的任务前先 `tman log` 看最近的流转和备注；解开 `blocked`、续上 `break` 都用 `start`，并写清楚原因。
 - **并发**：多个 Agent 同时写是安全的（SQLite WAL + 写入排队），`claim` 是原子的。
 
-让别的 Agent 零上下文上手：在它的指令里写一句"先执行 `tman guide`"。
+让别的 Agent 零上下文上手：在它的指令里写一句"先执行 `tman guide`"；通过 MCP 接入的，让它先调用 `guide` 工具。
+
+## MCP
+
+`tman mcp` 是同一个二进制里的 MCP 服务器（stdio）：把 16 个常用命令变成工具，行为和命令行完全一致，工具内部执行的就是命令行。
+
+| 工具 | 参数 |
+| --- | --- |
+| `guide` | 速查协议，第一次用先读它 |
+| `add` | `title`（必填）、`desc`、`priority`、`tags`、`parent`、`due`、`assignee`、`status`、`workdir`、`cwd`、`project`、`actor` |
+| `list` | `status`、`all`、`tag`、`assignee`、`search`、`top`、`parent`、`all_projects`、`limit`、`cwd`、`project`、`json` |
+| `show` | `id`（必填）、`limit`、`json` |
+| `log` | `id`、`limit`、`all_projects`、`cwd`、`project`、`json` |
+| `start` | `ids`（必填）、`note`、`workdir`、`actor`、`json` |
+| `done` `block` `break` `reopen` `cancel` | `ids`（必填）、`note`、`actor`、`json` |
+| `note` | `id`、`text`（都必填）、`actor`、`json` |
+| `claim` | `id`（必填）、`force`、`actor`、`json` |
+| `update` | `id`（必填）、`title`、`desc`、`priority`、`add_tags`、`remove_tags`、`tags`、`due`、`assignee`、`parent`、`unparent`、`workdir`、`actor`、`json` |
+| `scan` | `after`、`dry_run`、`all_projects`、`ignore`、`cwd`、`project`、`json` |
+| `projects` | `cwd`、`project`、`json` |
+
+- **`cwd`**：MCP 客户端在它自己的目录里启动服务器，所以依赖位置的五个工具（`add` `list` `log` `scan` `projects`）要传 `cwd`，也就是当前工作目录的绝对路径；命令就在那里执行，项目识别、workdir 的记录和在 shell 里一样。
+- **`actor`**：写操作带上你的名字，记进任务历史；不传用服务器环境里的 `TM_ACTOR`。
+- **返回**：默认是人类可读的文本，`"json": true` 要 JSON；`add` 总是返回任务的 JSON。参数写错会返回一段说明文字，照着改即可。
+
+一个 Agent 开始干活时大致是：`guide` → `add`（带 `cwd`）→ `start`，过程中 `note`，收尾 `done`；知道自己要中断时 `break`。
+
+接进 ZCode（`~/.zcode/cli/config.json`，所有项目可用；要写绝对路径）：
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "tman": {
+        "type": "stdio",
+        "command": "/home/me/.cargo/bin/tman",
+        "args": ["mcp"],
+        "env": { "TM_ACTOR": "zcode" }
+      }
+    }
+  }
+}
+```
+
+MCP 服务器在会话启动时连接，状态在 ZCode 的 **Settings → MCP** 里看。
+
+用 `mcpServers` 写法的客户端（`tman` 要在 PATH 里）：
+
+```json
+{
+  "mcpServers": {
+    "tman": { "command": "tman", "args": ["mcp"], "env": { "TM_ACTOR": "claude" } }
+  }
+}
+```
+
+`env` 里的 `TM_ACTOR` 是这个客户端所有写入的默认 actor，窗口里一眼能认出是谁做的。项目管理、`move`、`delete` 没有做成工具，继续用命令行。
 
 ## 桌面查看器
 
@@ -211,4 +269,4 @@ cargo clippy --all-targets
 cargo build --release     # 日常用 release：debug 二进制大而且慢
 ```
 
-`src/store.rs` SQLite 存储与迁移，`src/scan.rs` 中断检测，`src/config.rs` 项目识别与环境变量，`src/cli.rs` 命令行，`src/gui/` 桌面查看器（gpui）。
+`src/store.rs` SQLite 存储与迁移，`src/scan.rs` 中断检测，`src/config.rs` 项目识别与环境变量，`src/cli.rs` 命令行，`src/mcp.rs` MCP 服务器，`src/gui/` 桌面查看器（gpui）。

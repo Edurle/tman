@@ -11,6 +11,7 @@ use serde::Serialize;
 use crate::config::{self, Context};
 use crate::format::{self as fmt, Cell};
 use crate::gui;
+use crate::mcp;
 use crate::model::*;
 use crate::scan::{self, ScanOptions, Verdict};
 use crate::store::{
@@ -207,6 +208,8 @@ pub enum Command {
     Path,
     /// Short protocol reference for agents
     Guide,
+    /// Serve tman's commands as MCP tools over stdio, for editors and agents
+    Mcp,
 }
 
 #[derive(Subcommand)]
@@ -442,6 +445,10 @@ pub fn run(cli: Cli) -> Result<()> {
         print!("{}", GUIDE);
         return Ok(());
     }
+    // The server runs each command as a child process; it opens no database here.
+    if matches!(cli.command, Command::Mcp) {
+        return mcp::serve();
+    }
     // Which project the current directory means can depend on the database, so
     // that opens first; `path` reports the answer and opens it too.
     let mut store = Store::open(&ctx.db_path)?;
@@ -620,7 +627,7 @@ pub fn run(cli: Cli) -> Result<()> {
             };
             gui::run(ctx.db_path.clone(), scope, ctx.project.clone(), select)?
         }
-        Command::Path | Command::Guide => unreachable!("handled above"),
+        Command::Mcp | Command::Path | Command::Guide => unreachable!("handled above"),
     }
     Ok(())
 }
@@ -1429,12 +1436,13 @@ fn project_show(store: &mut Store, name: &str, json: bool, color: bool) -> Resul
     Ok(())
 }
 
-const GUIDE: &str = r#"tman — task ledger for agents
+pub(crate) const GUIDE: &str = r#"tman — task ledger for agents
 
 Setup
   export TM_ACTOR=<your name>      # recorded on every change you make
   export TM_PROJECT=<name>         # default: see Projects below; "_default" when nowhere
   DB: ~/.local/share/tman/tasks.db # override with --db PATH or TM_DB_PATH
+  MCP: tman mcp                    # the same commands as tools: each takes `cwd`, writes take `actor`
 
 Lifecycle   (ids are global integers; `tman add` prints the new id)
   tman add "TITLE" [--desc TEXT] [-p low|normal|high|urgent] [--tag T]... [--parent ID]

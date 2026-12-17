@@ -5,6 +5,7 @@ mod cli;
 mod config;
 mod format;
 mod gui;
+mod mcp;
 mod model;
 mod scan;
 mod store;
