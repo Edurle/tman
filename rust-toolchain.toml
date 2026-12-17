@@ -1,0 +1,5 @@
+[toolchain]
+# gpui 0.3 needs the stabilized `trim_prefix` Option return (Rust 1.100+).
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
