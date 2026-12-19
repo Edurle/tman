@@ -16,9 +16,10 @@ use rusqlite::{
     Connection, OptionalExtension, Row, Transaction, TransactionBehavior, types::Value as DbValue,
 };
 
+use crate::jobs::{JOB_EVENTS_TABLE, JOBS_INDEXES, JOBS_TABLE};
 use crate::model::*;
 
-const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i32 = 5;
 
 /// Column order of `tasks`, shared by the table definition, `TASK_COLS` and `row_to_task`.
 const TASKS_TABLE: &str = r#"
@@ -112,6 +113,15 @@ fn migrate_3_to_4() -> String {
     )
 }
 
+/// v4 → v5: background jobs, with a history of their own. New tables only,
+/// so nothing is rebuilt.
+fn migrate_4_to_5() -> String {
+    format!(
+        "CREATE TABLE jobs ({JOBS_TABLE});\
+         CREATE TABLE job_events ({JOB_EVENTS_TABLE});{JOBS_INDEXES}"
+    )
+}
+
 /// v1 → v2: a `workdir` per task, the `break` status and a `meta` table. The
 /// status list lives in a CHECK constraint, which SQLite cannot alter, so the
 /// table is rebuilt and its rows copied over.
@@ -138,7 +148,7 @@ const EVENT_COLS: &str =
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Store {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 /// Values for a new task. `project` is ignored (inherited from the parent) when `parent_id` is set.
@@ -279,7 +289,9 @@ impl Store {
             tx.execute_batch(&format!(
                 "CREATE TABLE tasks ({TASKS_TABLE});{TASKS_INDEXES}{EVENTS_AND_META}\
                  CREATE TABLE projects ({PROJECTS_TABLE});\
-                 CREATE TABLE project_dirs ({PROJECT_DIRS_TABLE});"
+                 CREATE TABLE project_dirs ({PROJECT_DIRS_TABLE});\
+                 CREATE TABLE jobs ({JOBS_TABLE});\
+                 CREATE TABLE job_events ({JOB_EVENTS_TABLE});{JOBS_INDEXES}"
             ))
             .context("create schema")?;
             set_schema_version(&tx, SCHEMA_VERSION)?;
@@ -314,6 +326,10 @@ impl Store {
                 tx.execute_batch(&migrate_3_to_4())
                     .context("migrate schema to version 4")?;
             }
+            if version < 5 {
+                tx.execute_batch(&migrate_4_to_5())
+                    .context("migrate schema to version 5")?;
+            }
             set_schema_version(&tx, SCHEMA_VERSION)?;
             tx.commit()?;
             Ok(())
@@ -331,7 +347,7 @@ impl Store {
         Ok(())
     }
 
-    fn immediate(&mut self) -> Result<Transaction<'_>> {
+    pub(crate) fn immediate(&mut self) -> Result<Transaction<'_>> {
         Ok(self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?)
@@ -1154,7 +1170,7 @@ fn record_refile(
 }
 
 /// Makes sure a project a task refers to has its row.
-fn ensure_project(conn: &Connection, name: &str, actor: &str) -> Result<()> {
+pub(crate) fn ensure_project(conn: &Connection, name: &str, actor: &str) -> Result<()> {
     conn.execute(
         "INSERT INTO projects (name, created_at, created_by) VALUES (?1, ?2, ?3)
          ON CONFLICT(name) DO NOTHING",
@@ -2291,6 +2307,54 @@ CREATE INDEX events_task ON events(task_id, id);
             .unwrap();
         store.project_remove("bare", None, "t").unwrap();
         assert_eq!(store.project_dirs().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_version_4_database_migrates_in_place() {
+        use crate::jobs::{JobQuery, JobStatus, NewJob};
+        let (_dir, path) = tmp_db();
+        {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let conn = Connection::open(&path).unwrap();
+            // Exactly what the fourth release left: tasks and projects, no jobs.
+            conn.execute_batch(&format!(
+                "CREATE TABLE tasks ({TASKS_TABLE});{TASKS_INDEXES}{EVENTS_AND_META}\
+                 CREATE TABLE projects ({PROJECTS_TABLE});\
+                 CREATE TABLE project_dirs ({PROJECT_DIRS_TABLE});"
+            ))
+            .unwrap();
+            conn.execute_batch(
+                "INSERT INTO tasks (project, title, status, created_at, updated_at, created_by, updated_by)
+                 VALUES ('a', 'one', 'todo', 10, 10, 'x', 'x');
+                 PRAGMA user_version = 4;",
+            )
+            .unwrap();
+        }
+
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(titles(&store, &Query::default()), vec!["one"]);
+        // Jobs are ordinary rows from here on, and a job's history goes with it.
+        let job = store
+            .job_insert(NewJob {
+                project: "a".into(),
+                title: String::new(),
+                command: "echo hi".into(),
+                cwd: None,
+                priority: crate::model::Priority::Normal,
+                actor: "x".into(),
+            })
+            .unwrap();
+        assert_eq!(job.status, JobStatus::Queued);
+        assert_eq!(store.job_events(job.id, 10).unwrap().len(), 1);
+        assert_eq!(
+            store.job_claim_next("runner", 20).unwrap().unwrap().status,
+            JobStatus::Running
+        );
+        // Stopped before any process was recorded: ended on the spot.
+        store.job_cancel(job.id, "x").unwrap();
+        assert_eq!(store.job_delete_finished(i64::MAX).unwrap(), [job.id]);
+        assert!(store.job_list(&JobQuery::default()).unwrap().is_empty());
+        assert_eq!(titles(&store, &Query::default()), vec!["one"], "untouched");
     }
 
     #[test]

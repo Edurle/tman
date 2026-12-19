@@ -1,10 +1,12 @@
 //! `tman`: a task ledger that agents write to from the command line and
-//! humans inspect in a desktop window. See `tman guide` for the protocol.
+//! humans inspect in a desktop window, and a queue that runs commands in the
+//! background. See `tman guide` for the protocol.
 
 mod cli;
 mod config;
 mod format;
 mod gui;
+mod jobs;
 mod mcp;
 mod model;
 mod scan;

@@ -19,7 +19,7 @@ pub(crate) fn ser_iso<S: Serializer>(secs: &i64, s: S) -> Result<S::Ok, S::Error
     s.serialize_str(&iso(*secs))
 }
 
-fn ser_iso_opt<S: Serializer>(secs: &Option<i64>, s: S) -> Result<S::Ok, S::Error> {
+pub(crate) fn ser_iso_opt<S: Serializer>(secs: &Option<i64>, s: S) -> Result<S::Ok, S::Error> {
     match secs {
         Some(secs) => s.serialize_str(&iso(*secs)),
         None => s.serialize_none(),
@@ -219,6 +219,16 @@ pub enum EventKind {
 }
 
 impl EventKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EventKind::Created => "created",
+            EventKind::Updated => "updated",
+            EventKind::Note => "note",
+            EventKind::Deleted => "deleted",
+            EventKind::Restored => "restored",
+        }
+    }
+
     pub fn parse(input: &str) -> Option<EventKind> {
         Some(match input {
             "created" => EventKind::Created,
@@ -244,6 +254,38 @@ pub struct Event {
     pub old_value: Option<String>,
     pub new_value: Option<String>,
     pub body: Option<String>,
+}
+
+/// One history record, read the same whether it is a task's or a job's: the
+/// two keep their history in different tables, and both are shown as a story
+/// of who changed what, when.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Entry<'a> {
+    pub at: i64,
+    pub actor: &'a str,
+    pub kind: EventKind,
+    pub field: Option<&'a str>,
+    pub old_value: Option<&'a str>,
+    pub new_value: Option<&'a str>,
+    pub body: Option<&'a str>,
+}
+
+pub trait HistoryEntry {
+    fn entry(&self) -> Entry<'_>;
+}
+
+impl HistoryEntry for Event {
+    fn entry(&self) -> Entry<'_> {
+        Entry {
+            at: self.at,
+            actor: &self.actor,
+            kind: self.kind,
+            field: self.field.as_deref(),
+            old_value: self.old_value.as_deref(),
+            new_value: self.new_value.as_deref(),
+            body: self.body.as_deref(),
+        }
+    }
 }
 
 /// A project and how its live tasks stand. Every project a task refers to has

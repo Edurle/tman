@@ -1,27 +1,50 @@
 //! Desktop viewer built on GPUI: a read-mostly window over the same SQLite
-//! file the CLI writes to. It never holds the database open between refreshes;
-//! a background task re-reads it once a second, so agent activity shows up live.
+//! file the CLI writes to, with two pages, tasks and jobs. It never holds the
+//! database open between refreshes; a background task re-reads it once a
+//! second, so agent activity and running commands show up live.
 
+mod frame;
+mod jobs;
+#[cfg(test)]
+mod keys;
 mod render;
+#[cfg(all(test, feature = "snapshots"))]
+mod snapshots;
+mod tasks;
 mod theme;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Result;
 use gpui::{
-    App, AppContext as _, Bounds, Context, FocusHandle, ScrollStrategy, Task as GpuiTask,
-    TaskExt as _, TitlebarOptions, UniformListScrollHandle, WindowBounds, WindowOptions, px, size,
+    App, AppContext as _, Bounds, Context, Decorations, FocusHandle, Pixels, Point, ScrollHandle,
+    ScrollStrategy, Subscription, Task as GpuiTask, TaskExt as _, TitlebarOptions,
+    UniformListScrollHandle, Window, WindowBounds, WindowOptions, point, px, size,
 };
 
+use crate::jobs::{Job, JobCounts, JobQuery};
 use crate::model::{Event, ProjectSummary, Status, Task, now, tree_order};
 use crate::scan::{self, ScanOptions};
 use crate::store::{ParentFilter, Query, Store, TaskPatch};
+pub(crate) use jobs::{JobDetail, JobFilter};
 use theme::Theme;
 
 /// How often the window re-reads the database.
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Height of one row, in either list.
+pub(crate) const ROW_HEIGHT: Pixels = px(30.);
+
+/// How much of a job's output the window keeps and shows, read from the end.
+pub(crate) const OUTPUT_SHOWN: u64 = 16 * 1024;
+
+/// Jobs that ended within this many seconds are still listed: a week.
+const JOBS_REMEMBERED: i64 = 7 * 86_400;
+
+/// The most jobs read at a time: what is going on, then the latest to end.
+const JOBS_SHOWN: usize = 300;
 
 /// Seconds between two looks for interrupted work.
 const SCAN_INTERVAL: i64 = 5 * 60;
@@ -41,7 +64,7 @@ fn scan_due(attempted_at: Option<i64>, failed: bool, unseen: bool, now: i64) -> 
 }
 
 /// Which projects the list covers.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum Scope {
     All,
     Project(String),
@@ -103,6 +126,31 @@ impl Filter {
     }
 }
 
+/// The two things the window is about. `tab` and `ctrl-1`/`ctrl-2` switch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Page {
+    Tasks,
+    Jobs,
+}
+
+/// How a selection move is meant: a step, an end of the list, or a page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Move {
+    Step(i32),
+    First,
+    Last,
+    /// A page up (negative) or down (positive).
+    Page(i32),
+}
+
+/// What the window opens on: the tasks page, or the jobs page with a job
+/// picked out. `tman gui --select` and `tman gui --job`.
+#[derive(Clone, Copy, Debug)]
+pub enum Start {
+    Tasks { selected: Option<i64> },
+    Jobs { selected: Option<i64> },
+}
+
 /// Everything shown about the selected task.
 pub(crate) struct Detail {
     pub task: Task,
@@ -117,6 +165,13 @@ struct Snapshot {
     /// and switching filters needs no database round trip.
     tasks: Vec<Task>,
     detail: Option<Detail>,
+    /// What is going on and lately ended, for the same reason.
+    jobs: Vec<Job>,
+    job_detail: Option<JobDetail>,
+    /// Running and paused jobs by project, for the sidebar.
+    job_counts: HashMap<String, JobCounts>,
+    slots: usize,
+    runner_at_work: bool,
     at: i64,
 }
 
@@ -130,6 +185,54 @@ pub(crate) struct Activity {
     /// could be read.
     pub last_change: Option<i64>,
 }
+
+/// Width of the list a right-click opens.
+const MENU_WIDTH: Pixels = px(264.);
+
+/// Room left between that list and the edges of the window.
+const MENU_EDGE: Pixels = px(8.);
+
+/// How long a notice stays up by itself. A test has not that long.
+const NOTICE_FOR: Duration = if cfg!(test) {
+    Duration::from_millis(600)
+} else {
+    Duration::from_secs(8)
+};
+
+/// A row the list of a right-click was opened on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Subject {
+    Task(i64),
+    Job(i64),
+}
+
+/// That list: what can be done to a row, open over the window with its corner
+/// at `at` — counted in points of the content, from its top-left — until
+/// something is chosen or it is dismissed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Menu {
+    pub subject: Subject,
+    pub at: Point<Pixels>,
+}
+
+/// What a notice is about: something went wrong, or something was done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoticeKind {
+    Error,
+    Info,
+}
+
+/// The notice up by the corner of the window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Notice {
+    pub kind: NoticeKind,
+    pub text: String,
+    /// Which notice this is, so the one that ends an older showing leaves a newer one up.
+    id: u64,
+}
+
+/// A change to write to the database, on a thread of its own.
+type Change = Box<dyn FnOnce(&mut Store) -> Result<()> + Send>;
 
 /// A visible row: an index into `TaskApp::tasks` plus its nesting depth.
 #[derive(Clone, Copy)]
@@ -164,8 +267,13 @@ pub(crate) struct TaskApp {
     scanning: bool,
     /// A change is being written; further changes wait for it.
     pub(crate) busy: bool,
+    /// Changes still to be written, oldest first.
+    waiting: VecDeque<Change>,
     /// The detail pane is asking which project the selected task should go to.
     pub(crate) moving: bool,
+    pub(crate) page: Page,
+    /// The list of keys is open over whatever else the window shows.
+    pub(crate) help: bool,
     pub(crate) focus_handle: FocusHandle,
     pub(crate) list_scroll: UniformListScrollHandle,
     db_path: PathBuf,
@@ -173,12 +281,52 @@ pub(crate) struct TaskApp {
     actor: String,
     /// A refresh is in flight; polling skips a beat rather than stacking reads.
     loading: bool,
+    /// Whether a job left waiting may be given a runner from this window. Off
+    /// in tests, whose executable is a test harness and not tman.
+    spawn_runners: bool,
+    pub(crate) jobs: Vec<Job>,
+    /// Indices into `jobs`, in order, that pass the job filter.
+    pub(crate) job_rows: Vec<usize>,
+    pub(crate) job_filter: JobFilter,
+    pub(crate) job_selected: Option<i64>,
+    pub(crate) job_detail: Option<JobDetail>,
+    pub(crate) job_counts: HashMap<String, JobCounts>,
+    /// How many jobs the runner lets run at once.
+    pub(crate) slots: usize,
+    pub(crate) runner_at_work: bool,
+    pub(crate) job_scroll: UniformListScrollHandle,
+    pub(crate) output_scroll: ScrollHandle,
+    /// The output shown last time, to tell new lines from the same ones again.
+    output_seen: Option<(Option<i64>, String)>,
+    /// The frame the window is to draw, where a test or a snapshot cannot ask
+    /// a compositor for one.
+    pub(crate) decorations: Option<Decorations>,
+    /// Whether the window has the keyboard focus; without it, it is dimmed a little.
+    pub(crate) active: bool,
+    /// The list opened by a right-click on a row.
+    pub(crate) menu: Option<Menu>,
+    /// The notice up, if any, and how many have been shown.
+    pub(crate) notice: Option<Notice>,
+    notices: u64,
+    /// The window's title as last set on the platform.
+    title: String,
+    /// What presses on the window's own frame asked for, in order. A test has
+    /// no compositor to answer them.
+    #[cfg(test)]
+    pub(crate) asked: Vec<frame::Ask>,
     _poll: GpuiTask<()>,
+    _subscriptions: Vec<Subscription>,
 }
 
 /// Reads everything the window shows in one go. Runs on a background thread.
-fn load(db_path: PathBuf, scope: Scope, selected: Option<i64>) -> Result<Snapshot> {
-    let store = Store::open(&db_path)?;
+fn load(
+    db_path: PathBuf,
+    scope: Scope,
+    selected: Option<i64>,
+    job_selected: Option<i64>,
+    spawn_runners: bool,
+) -> Result<Snapshot> {
+    let mut store = Store::open(&db_path)?;
     let projects = store.projects()?;
     let tasks = store.list(&Query {
         project: scope.project(),
@@ -202,11 +350,46 @@ fn load(db_path: PathBuf, scope: Scope, selected: Option<i64>) -> Result<Snapsho
         }),
         None => None,
     };
+    let at = crate::model::now();
+    let jobs = store.job_list(&JobQuery {
+        project: scope.project(),
+        finished_since: Some(at - JOBS_REMEMBERED),
+        limit: Some(JOBS_SHOWN),
+        ..JobQuery::default()
+    })?;
+    let job_detail = job_selected
+        .and_then(|id| store.job_get(id).ok().flatten())
+        .map(|job| {
+            let output =
+                crate::jobs::read_tail(&crate::jobs::log_path(&db_path, job.id), OUTPUT_SHOWN);
+            let mut events = store.job_events(job.id, 200).unwrap_or_default();
+            events.reverse();
+            JobDetail {
+                job,
+                events,
+                output,
+            }
+        });
+    let job_counts = store.job_counts()?;
+    let slots = store.job_slots();
+    // A job waiting with no runner at work is given one, here on the
+    // background thread, where waiting for it to start costs the window nothing.
+    if spawn_runners && let Some(mut child) = crate::jobs::runner::ensure_for(&mut store, &db_path)?
+    {
+        // Reaped apart, so the window never sits on a finished runner.
+        std::thread::spawn(move || drop(child.wait()));
+    }
+    let runner_at_work = crate::jobs::runner::is_running(&db_path);
     Ok(Snapshot {
         projects,
         tasks,
         detail,
-        at: crate::model::now(),
+        jobs,
+        job_detail,
+        job_counts,
+        slots,
+        runner_at_work,
+        at,
     })
 }
 
@@ -240,17 +423,11 @@ pub(crate) fn compute_rows(tasks: &[Task], filter: Filter) -> Vec<Row> {
     .collect()
 }
 
-/// The task a selection move lands on: the current row plus `step`, clamped to
-/// the ends. Without a selection, forward moves pick the first row and backward
-/// moves the last. `None` when nothing is visible.
-pub(crate) fn stepped_selection(
-    tasks: &[Task],
-    rows: &[Row],
-    selected: Option<i64>,
-    step: i32,
-) -> Option<i64> {
-    let last = rows.len().checked_sub(1)?;
-    let ids: Vec<i64> = rows.iter().map(|row| tasks[row.task].id).collect();
+/// The row a selection move lands on in a list of visible ids: the current one
+/// plus `step`, clamped to the ends. Without a selection, forward moves pick
+/// the first row and backward moves the last. `None` when nothing is visible.
+pub(crate) fn stepped_in(ids: &[i64], selected: Option<i64>, step: i32) -> Option<i64> {
+    let last = ids.len().checked_sub(1)?;
     let next = match selected.and_then(|id| ids.iter().position(|x| *x == id)) {
         Some(position) => (position as i32 + step).clamp(0, last as i32),
         None if step > 0 => 0,
@@ -259,14 +436,40 @@ pub(crate) fn stepped_selection(
     Some(ids[next as usize])
 }
 
+/// How many rows a list shows at once, less one so that a page move leaves a
+/// line in view to tell direction by. At least one.
+pub(super) fn rows_per_page(handle: &UniformListScrollHandle) -> i32 {
+    let height = handle.0.borrow().base_handle.bounds().size.height;
+    ((f32::from(height) / f32::from(ROW_HEIGHT)).floor() as i32)
+        .max(1)
+        .saturating_sub(1)
+}
+
 impl TaskApp {
     fn new(
         db_path: PathBuf,
         scope: Scope,
         home_project: String,
-        selected: Option<i64>,
+        start: Start,
         cx: &mut Context<Self>,
     ) -> TaskApp {
+        TaskApp::new_with(db_path, scope, home_project, start, true, cx)
+    }
+
+    /// `spawn_runners` off keeps the window from starting a job runner, for
+    /// tests that are not the tman executable.
+    fn new_with(
+        db_path: PathBuf,
+        scope: Scope,
+        home_project: String,
+        start: Start,
+        spawn_runners: bool,
+        cx: &mut Context<Self>,
+    ) -> TaskApp {
+        let (page, selected, job_selected) = match start {
+            Start::Tasks { selected } => (Page::Tasks, selected, None),
+            Start::Jobs { selected } => (Page::Jobs, None, selected),
+        };
         let poll = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(POLL_INTERVAL).await;
@@ -283,10 +486,12 @@ impl TaskApp {
             }
         });
         let mut app = TaskApp {
-            theme: Theme::dark(),
+            theme: Theme::dark(cx),
             actor: format!("gui:{}", crate::config::user_name()),
             home_project,
             scope,
+            page,
+            help: false,
             filter: Filter::Open,
             projects: Vec::new(),
             tasks: Vec::new(),
@@ -303,15 +508,177 @@ impl TaskApp {
             scanning: false,
             loading: false,
             busy: false,
+            waiting: VecDeque::new(),
             moving: false,
             focus_handle: cx.focus_handle(),
             list_scroll: UniformListScrollHandle::new(),
             db_path,
+            spawn_runners,
+            jobs: Vec::new(),
+            job_rows: Vec::new(),
+            job_filter: JobFilter::Active,
+            job_selected,
+            job_detail: None,
+            job_counts: HashMap::new(),
+            slots: crate::jobs::DEFAULT_SLOTS,
+            runner_at_work: false,
+            job_scroll: UniformListScrollHandle::new(),
+            output_scroll: ScrollHandle::new(),
+            output_seen: None,
+            decorations: None,
+            // Until the window says otherwise.
+            active: true,
+            menu: None,
+            notice: None,
+            notices: 0,
+            title: String::new(),
+            #[cfg(test)]
+            asked: Vec::new(),
             _poll: poll,
+            _subscriptions: Vec::new(),
         };
         app.refresh(cx);
         app.scan_for_breaks(cx);
         app
+    }
+
+    /// Keeps up with the window around the view: whether it has the keyboard
+    /// focus, and — since the frame is drawn from what the compositor reports
+    /// on every frame — when that changes.
+    fn watch_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active = window.is_window_active();
+        self._subscriptions = vec![
+            cx.observe_window_activation(window, |this, window, cx| {
+                this.active = window.is_window_active();
+                cx.notify();
+            }),
+            cx.observe_window_appearance(window, |_, window, _| window.refresh()),
+        ];
+    }
+
+    /// Does what a press on the window's own frame asks for.
+    pub(crate) fn ask(&mut self, ask: frame::Ask, window: &mut Window) {
+        #[cfg(test)]
+        self.asked.push(ask);
+        match ask {
+            frame::Ask::Minimize => window.minimize_window(),
+            frame::Ask::Zoom => window.zoom_window(),
+            frame::Ask::Close => window.remove_window(),
+            frame::Ask::Drag => window.start_window_move(),
+            frame::Ask::Resize(edge) => window.start_window_resize(edge),
+            frame::Ask::Menu(at) => window.show_window_menu(at),
+        }
+    }
+
+    /// What the window is called where the platform lists windows.
+    pub(super) fn window_title(&self) -> String {
+        match &self.scope {
+            Scope::All => "tman — All projects".to_string(),
+            Scope::Project(project) => format!("tman — {project}"),
+        }
+    }
+
+    /// Sets the window's title when it is not what was last set.
+    pub(super) fn title_window(&mut self, window: &mut Window) {
+        let title = self.window_title();
+        if title != self.title {
+            self.title = title.clone();
+            window.set_window_title(&title);
+        }
+    }
+
+    /// Shows `text` by the corner of the window for a while: what went wrong
+    /// with a change, or what one did. It goes away by itself.
+    pub(crate) fn flash(
+        &mut self,
+        kind: NoticeKind,
+        text: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.notices += 1;
+        self.notice = Some(Notice {
+            kind,
+            text: text.into(),
+            id: self.notices,
+        });
+        cx.notify();
+        let id = self.notices;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NOTICE_FOR).await;
+            _ = this.update(cx, |this, cx| {
+                if this.notice.as_ref().is_some_and(|notice| notice.id == id) {
+                    this.notice = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Opens the list of what can be done to `subject`, with its corner by
+    /// the point pressed and, where that would run off the window, inside it.
+    pub(crate) fn open_menu(
+        &mut self,
+        subject: Subject,
+        pressed: Point<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.help {
+            return;
+        }
+        let frame = frame::Frame::new(window.window_decorations(), self.decorations);
+        let room = window.viewport_size()
+            - gpui::size(frame.left() + frame.right(), frame.top() + frame.bottom());
+        let pressed = pressed - frame.origin();
+        let keep_inside = |at: Pixels, extent: Pixels, room: Pixels| {
+            let most = room - extent - 2. * MENU_EDGE;
+            if most < MENU_EDGE {
+                MENU_EDGE
+            } else {
+                at.clamp(MENU_EDGE, most)
+            }
+        };
+        self.menu = Some(Menu {
+            subject,
+            at: point(
+                keep_inside(pressed.x, MENU_WIDTH, room.width),
+                keep_inside(
+                    pressed.y,
+                    render::menu_extent(self.menu_rows(subject)),
+                    room.height,
+                ),
+            ),
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_menu(&mut self, cx: &mut Context<Self>) {
+        if self.menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// How many rows the menu for `subject` has in each of its parts.
+    fn menu_rows(&self, subject: Subject) -> render::MenuRows {
+        match subject {
+            Subject::Task(id) => match self.tasks.iter().find(|task| task.id == id) {
+                Some(task) => render::MenuRows {
+                    moves: tasks::task_moves(task.status).len(),
+                    priority: true,
+                    targets: Some(move_targets(&self.projects, task).len()),
+                },
+                None => render::MenuRows::none(),
+            },
+            Subject::Job(id) => match self.jobs.iter().find(|job| job.id == id) {
+                Some(job) => render::MenuRows {
+                    moves: jobs::job_moves(job.status).len(),
+                    priority: true,
+                    targets: None,
+                },
+                None => render::MenuRows::none(),
+            },
+        }
     }
 
     /// Re-reads the database on a background thread and swaps in the result.
@@ -323,9 +690,13 @@ impl TaskApp {
         let db_path = self.db_path.clone();
         let scope = self.scope.clone();
         let selected = self.selected;
+        let job_selected = self.job_selected;
+        let spawn_runners = self.spawn_runners;
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { load(db_path, scope, selected) })
+                .background_spawn(async move {
+                    load(db_path, scope, selected, job_selected, spawn_runners)
+                })
                 .await;
             this.update(cx, |this, cx| {
                 this.loading = false;
@@ -443,6 +814,7 @@ impl TaskApp {
     }
 
     fn apply(&mut self, snapshot: Snapshot) {
+        let first = self.refreshed_at.is_none();
         let shown = self.detail.as_ref().map(|detail| detail.task.id);
         self.projects = snapshot.projects;
         self.tasks = snapshot.tasks;
@@ -455,8 +827,46 @@ impl TaskApp {
         if self.detail.as_ref().map(|detail| detail.task.id) != shown {
             self.moving = false;
         }
+
+        self.jobs = snapshot.jobs;
+        self.job_counts = snapshot.job_counts;
+        self.slots = snapshot.slots;
+        self.runner_at_work = snapshot.runner_at_work;
+        self.job_detail = snapshot.job_detail;
+        if self.job_detail.is_none() {
+            self.job_selected = None;
+        }
+        // Output follows its end as it grows, but only when it changed: left
+        // alone otherwise, so scrolling up through it is not undone every second.
+        let seen = self
+            .job_detail
+            .as_ref()
+            .map(|detail| (Some(detail.job.id), detail.output.clone()));
+        if seen != self.output_seen {
+            self.output_seen = seen;
+            self.follow_output();
+        }
+        self.rebuild_job_rows();
         self.refreshed_at = Some(snapshot.at);
         self.rebuild_rows();
+        // Opened on something the filter keeps out (a job that ended, a closed
+        // task): show every row this once, so the one asked for is among them.
+        if first {
+            let job_hidden = self
+                .job_selected
+                .is_some_and(|id| !self.job_rows.iter().any(|&i| self.jobs[i].id == id));
+            let task_hidden = self
+                .selected
+                .is_some_and(|id| !self.rows.iter().any(|row| self.tasks[row.task].id == id));
+            if job_hidden {
+                self.job_filter = JobFilter::All;
+                self.rebuild_job_rows();
+            }
+            if task_hidden {
+                self.filter = Filter::All;
+                self.rebuild_rows();
+            }
+        }
     }
 
     /// Recomputes the visible rows.
@@ -472,10 +882,48 @@ impl TaskApp {
         }
     }
 
+    /// Moves to another page. What was selected on each stays selected there.
+    pub(crate) fn show_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        if self.page != page {
+            self.page = page;
+            self.moving = false;
+            self.help = false;
+            self.menu = None;
+            cx.notify();
+        }
+    }
+
+    /// Opens or closes the list of keys.
+    pub(crate) fn toggle_help(&mut self, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.help = !self.help;
+        cx.notify();
+    }
+
+    /// The filter numbered `index`, counting the chips from the left; the
+    /// number keys follow the chips on whichever page is showing.
+    pub(crate) fn set_filter_index(&mut self, index: usize, cx: &mut Context<Self>) {
+        match self.page {
+            Page::Tasks => {
+                if let Some(filter) = Filter::ALL.get(index) {
+                    self.set_filter(*filter, cx);
+                }
+            }
+            Page::Jobs => {
+                if let Some(filter) = JobFilter::ALL.get(index) {
+                    self.set_job_filter(*filter, cx);
+                }
+            }
+        }
+    }
+
     pub(crate) fn set_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
         self.scope = scope;
         self.selected = None;
         self.detail = None;
+        self.job_selected = None;
+        self.job_detail = None;
+        self.menu = None;
         self.refresh(cx);
     }
 
@@ -506,9 +954,97 @@ impl TaskApp {
 
     /// Moves the selection through the visible rows; `step` may overshoot the ends.
     pub(crate) fn move_selection(&mut self, step: i32, cx: &mut Context<Self>) {
-        if let Some(id) = stepped_selection(&self.tasks, &self.rows, self.selected, step) {
-            self.select(id, cx);
+        self.move_selection_by(Move::Step(step), cx);
+    }
+
+    /// Moves the selection on the page showing: by steps, to an end, or by pages.
+    pub(crate) fn move_selection_by(&mut self, movement: Move, cx: &mut Context<Self>) {
+        match self.page {
+            Page::Tasks => {
+                let ids: Vec<i64> = self
+                    .rows
+                    .iter()
+                    .map(|row| self.tasks[row.task].id)
+                    .collect();
+                let target = match movement {
+                    Move::Step(step) => stepped_in(&ids, self.selected, step),
+                    Move::First => ids.first().copied(),
+                    Move::Last => ids.last().copied(),
+                    Move::Page(direction) => stepped_in(
+                        &ids,
+                        self.selected,
+                        direction * rows_per_page(&self.list_scroll),
+                    ),
+                };
+                if let Some(id) = target {
+                    self.select(id, cx);
+                }
+            }
+            Page::Jobs => self.move_job_selection_by(movement, cx),
         }
+    }
+
+    /// What the space bar does on the page showing: a task is marked done, a
+    /// job paused or resumed.
+    pub(crate) fn primary_action(&mut self, cx: &mut Context<Self>) {
+        match self.page {
+            Page::Tasks => self.with_selected(cx, Self::toggle_done),
+            Page::Jobs => self.toggle_pause(cx),
+        }
+    }
+
+    /// `s`, get it going: a task starts, a paused job resumes.
+    pub(crate) fn start_selected(&mut self, cx: &mut Context<Self>) {
+        match self.page {
+            Page::Tasks => {
+                self.with_selected(cx, |this, id, cx| this.set_status(id, Status::Doing, cx))
+            }
+            Page::Jobs => self.with_job_selected(cx, Self::resume_job),
+        }
+    }
+
+    pub(crate) fn cancel_selected(&mut self, cx: &mut Context<Self>) {
+        match self.page {
+            Page::Tasks => self.with_selected(cx, |this, id, cx| {
+                this.set_status(id, Status::Cancelled, cx)
+            }),
+            Page::Jobs => self.with_job_selected(cx, Self::cancel_job),
+        }
+    }
+
+    /// A step up (`1`) or down (`-1`) the priority scale.
+    pub(crate) fn nudge_priority(&mut self, direction: i64, cx: &mut Context<Self>) {
+        match self.page {
+            Page::Tasks => self.with_selected(cx, |this, id, cx| {
+                this.nudge_task_priority(id, direction, cx)
+            }),
+            Page::Jobs => self.with_job_selected(cx, |this, id, cx| {
+                this.nudge_job_priority(id, direction, cx)
+            }),
+        }
+    }
+
+    /// `esc`: closes the list of keys or the menu, and with neither up,
+    /// selects nothing on the page showing.
+    pub(crate) fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        if self.help {
+            self.help = false;
+        } else if self.menu.is_some() {
+            self.menu = None;
+        } else {
+            match self.page {
+                Page::Tasks => {
+                    self.selected = None;
+                    self.detail = None;
+                    self.moving = false;
+                }
+                Page::Jobs => {
+                    self.job_selected = None;
+                    self.job_detail = None;
+                }
+            }
+        }
+        cx.notify();
     }
 
     /// Done toggles back to todo; any other open status goes to done.
@@ -545,47 +1081,92 @@ impl TaskApp {
         );
     }
 
-    /// Writes a change on a background thread, then refreshes.
-    fn patch_task(&mut self, id: i64, patch: TaskPatch, cx: &mut Context<Self>) {
+    /// Writes a change on a background thread, then refreshes. One change is
+    /// written at a time; one made while another is being written waits its
+    /// turn, so keys pressed quickly in a row all take effect.
+    fn write(
+        &mut self,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Store) -> Result<()> + Send + 'static,
+    ) {
+        // A key held down asks for more than anyone means to.
+        const PATIENCE: usize = 32;
         if self.busy {
+            if self.waiting.len() < PATIENCE {
+                self.waiting.push_back(Box::new(change));
+            }
             return;
         }
         self.busy = true;
         let db_path = self.db_path.clone();
-        let actor = self.actor.clone();
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    let mut store = Store::open(&db_path)?;
-                    store.update(id, &patch, &actor)?;
-                    Ok::<(), anyhow::Error>(())
-                })
-                .await;
-            this.update(cx, |this, cx| {
-                this.busy = false;
-                this.error = result.err().map(|error| format!("{error:#}"));
-                this.refresh(cx);
-            })
-            .ok();
+            let mut change: Change = Box::new(change);
+            loop {
+                let db_path = db_path.clone();
+                let result = cx
+                    .background_spawn(async move {
+                        let mut store = Store::open(&db_path)?;
+                        change(&mut store)
+                    })
+                    .await;
+                let next = this.update(cx, |this, cx| {
+                    // What went wrong with the change is noticed for a while; it
+                    // is not the lasting fault of a database that cannot be read.
+                    if let Err(error) = result {
+                        this.flash(NoticeKind::Error, format!("{error:#}"), cx);
+                    }
+                    match this.waiting.pop_front() {
+                        Some(next) => Some(next),
+                        None => {
+                            this.busy = false;
+                            this.refresh(cx);
+                            None
+                        }
+                    }
+                });
+                match next {
+                    Ok(Some(next)) => change = next,
+                    _ => break,
+                }
+            }
         })
         .detach();
     }
+
+    fn patch_task(&mut self, id: i64, patch: TaskPatch, cx: &mut Context<Self>) {
+        let actor = self.actor.clone();
+        self.write(cx, move |store| {
+            store.update(id, &patch, &actor)?;
+            Ok(())
+        });
+    }
+}
+
+/// What every window of the viewer needs: its keys, and an end when its last
+/// window closes.
+pub(crate) fn init(cx: &mut App) {
+    render::init(cx);
+    // However a window closes — its own close button, the compositor's, or
+    // ctrl-q — the program ends with the last of them.
+    cx.on_window_closed(|cx, _| {
+        if cx.windows().is_empty() {
+            cx.quit();
+        }
+    })
+    .detach();
 }
 
 /// Opens the viewer window. Returns when the window is closed.
-pub fn run(
-    db_path: PathBuf,
-    scope: Scope,
-    home_project: String,
-    selected: Option<i64>,
-) -> Result<()> {
+pub fn run(db_path: PathBuf, scope: Scope, home_project: String, start: Start) -> Result<()> {
     gpui_platform::application().run(move |cx: &mut App| {
-        render::init(cx);
-        let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
+        init(cx);
+        let bounds = Bounds::centered(None, size(px(1320.), px(840.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(960.), px(600.))),
+                window_min_size: Some(size(px(1040.), px(620.))),
+                // What the desktop knows the window by.
+                app_id: Some("tman".into()),
                 titlebar: Some(TitlebarOptions {
                     title: Some("tman".into()),
                     ..Default::default()
@@ -593,7 +1174,8 @@ pub fn run(
                 ..Default::default()
             },
             move |window, cx| {
-                let view = cx.new(|cx| TaskApp::new(db_path, scope, home_project, selected, cx));
+                let view = cx.new(|cx| TaskApp::new(db_path, scope, home_project, start, cx));
+                view.update(cx, |this, cx| this.watch_window(window, cx));
                 let focus_handle = view.read(cx).focus_handle.clone();
                 window.focus(&focus_handle, cx);
                 view
@@ -705,11 +1287,12 @@ mod tests {
         }
         gpui_platform::headless().run(move |cx: &mut App| {
             let view = cx.new(|cx| {
-                TaskApp::new(
+                TaskApp::new_with(
                     db_path.clone(),
                     Scope::Project("p".into()),
                     "p".into(),
-                    Some(a),
+                    Start::Tasks { selected: Some(a) },
+                    false,
                     cx,
                 )
             });
@@ -798,6 +1381,110 @@ mod tests {
             .expect("the scripted flow did not finish");
     }
 
+    /// Opened on a task the default filter keeps out, or on a job that ended:
+    /// every row is listed, so the one asked for is among them.
+    #[test]
+    fn opened_on_something_hidden_lists_every_row() {
+        use crate::jobs::{JobStatus, NewJob, Outcome};
+        use crate::store::NewTask;
+        use gpui::{App, AppContext as _, AsyncApp};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("tasks.sqlite");
+        let mut store = Store::open(&db_path).unwrap();
+        let new_task = |status: Status| NewTask {
+            project: "p".into(),
+            workdir: None,
+            parent_id: None,
+            title: "t".into(),
+            description: String::new(),
+            status,
+            priority: Priority::Normal,
+            assignee: None,
+            tags: vec![],
+            due_at: None,
+            actor: "test".into(),
+        };
+        store.insert(new_task(Status::Todo)).unwrap();
+        let closed = store.insert(new_task(Status::Done)).unwrap().id;
+        let job = store
+            .job_insert(NewJob {
+                project: "p".into(),
+                title: "echo hi".into(),
+                command: "echo hi".into(),
+                cwd: None,
+                priority: Priority::Normal,
+                actor: "test".into(),
+            })
+            .unwrap()
+            .id;
+        store.job_claim_next("runner", 1).unwrap().unwrap();
+        store
+            .job_finish(
+                job,
+                Outcome {
+                    status: JobStatus::Succeeded,
+                    exit_code: Some(0),
+                    error: None,
+                    note: "exit code 0 after 0s".into(),
+                },
+                "runner",
+            )
+            .unwrap();
+        drop(store);
+
+        let (report, reported) = std::sync::mpsc::channel::<()>();
+        gpui_platform::headless().run(move |cx: &mut App| {
+            let scope = || Scope::Project("p".into());
+            let tasks = cx.new(|cx| {
+                TaskApp::new_with(
+                    db_path.clone(),
+                    scope(),
+                    "p".into(),
+                    Start::Tasks {
+                        selected: Some(closed),
+                    },
+                    false,
+                    cx,
+                )
+            });
+            let jobs = cx.new(|cx| {
+                TaskApp::new_with(
+                    db_path.clone(),
+                    scope(),
+                    "p".into(),
+                    Start::Jobs {
+                        selected: Some(job),
+                    },
+                    false,
+                    cx,
+                )
+            });
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                let watchdog = cx.background_executor().timer(Duration::from_secs(20));
+                cx.background_executor()
+                    .timer(Duration::from_millis(400))
+                    .await;
+                let (filter, rows, selected) =
+                    tasks.read_with(cx, |this, _| (this.filter, this.rows.len(), this.selected));
+                assert_eq!((filter, rows, selected), (Filter::All, 2, Some(closed)));
+                let (filter, rows, selected) = jobs.read_with(cx, |this, _| {
+                    (this.job_filter, this.job_rows.len(), this.job_selected)
+                });
+                assert_eq!((filter, rows, selected), (JobFilter::All, 1, Some(job)));
+                assert_eq!(jobs.read_with(cx, |this, _| this.page), Page::Jobs);
+                report.send(()).unwrap();
+                cx.update(|cx| cx.quit());
+                watchdog.await;
+            })
+            .detach();
+        });
+        reported
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the window did not load");
+    }
+
     #[test]
     fn scans_run_on_schedule_and_sooner_for_new_work() {
         // Never scanned: right away, unseen work or not.
@@ -876,11 +1563,12 @@ mod tests {
         let user = crate::config::user_name();
         gpui_platform::headless().run(move |cx: &mut App| {
             let view = cx.new(|cx| {
-                TaskApp::new(
+                TaskApp::new_with(
                     db_path.clone(),
                     Scope::Project("p".into()),
                     "p".into(),
-                    Some(id),
+                    Start::Tasks { selected: Some(id) },
+                    false,
                     cx,
                 )
             });
@@ -955,16 +1643,25 @@ mod tests {
             task(11, None, Status::Todo),
             task(12, None, Status::Done),
         ];
-        let rows = compute_rows(&tasks, Filter::Open);
-        assert_eq!(stepped_selection(&tasks, &rows, None, 1), Some(10));
-        assert_eq!(stepped_selection(&tasks, &rows, None, -1), Some(11));
-        assert_eq!(stepped_selection(&tasks, &rows, Some(10), 1), Some(11));
-        assert_eq!(stepped_selection(&tasks, &rows, Some(10), -1), Some(10));
-        assert_eq!(stepped_selection(&tasks, &rows, Some(11), 1), Some(11));
+        let visible = |filter| {
+            compute_rows(&tasks, filter)
+                .into_iter()
+                .map(|row| tasks[row.task].id)
+                .collect::<Vec<_>>()
+        };
+        let open = visible(Filter::Open);
+        let step = |selected, by| stepped_in(&open, selected, by);
+        assert_eq!(step(None, 1), Some(10));
+        assert_eq!(step(None, -1), Some(11));
+        assert_eq!(step(Some(10), 1), Some(11));
+        assert_eq!(step(Some(10), -1), Some(10));
+        assert_eq!(step(Some(11), 1), Some(11));
         // A selection that fell out of the filter behaves like no selection.
-        assert_eq!(stepped_selection(&tasks, &rows, Some(12), 1), Some(10));
-        assert_eq!(stepped_selection(&tasks, &rows, Some(12), -1), Some(11));
-        let none = compute_rows(&tasks, Filter::Doing);
-        assert_eq!(stepped_selection(&tasks, &none, Some(10), 1), None);
+        assert_eq!(step(Some(12), 1), Some(10));
+        assert_eq!(step(Some(12), -1), Some(11));
+        // Pages move further, and still stop at the ends.
+        assert_eq!(step(Some(10), 5), Some(11));
+        let none = visible(Filter::Doing);
+        assert_eq!(stepped_in(&none, Some(10), 1), None);
     }
 }

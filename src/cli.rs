@@ -11,6 +11,7 @@ use serde::Serialize;
 use crate::config::{self, Context};
 use crate::format::{self as fmt, Cell};
 use crate::gui;
+use crate::jobs;
 use crate::mcp;
 use crate::model::*;
 use crate::scan::{self, ScanOptions, Verdict};
@@ -195,14 +196,22 @@ pub enum Command {
     },
     /// Per-project task counts
     Projects,
+    /// Run shell commands in the background: queue them, watch them, pause and stop them
+    Job {
+        #[command(subcommand)]
+        command: jobs::cli::JobCommand,
+    },
     /// Open the desktop viewer
     Gui {
         /// Cover every project instead of the current one
         #[arg(long)]
         all_projects: bool,
         /// Start with this task selected
-        #[arg(long)]
+        #[arg(long, conflicts_with = "job")]
         select: Option<i64>,
+        /// Start on the jobs page with this job selected
+        #[arg(long)]
+        job: Option<i64>,
     },
     /// Print the database path and current project
     Path,
@@ -616,16 +625,30 @@ pub fn run(cli: Cli) -> Result<()> {
         }
         Command::Project { command } => project(&mut store, &ctx, &command, actor, json, color)?,
         Command::Projects => projects(&store, &ctx, false, json, color)?,
+        Command::Job { command } => match command {
+            // The runner keeps the database to itself; it is started apart.
+            jobs::cli::JobCommand::Run => {
+                if !jobs::runner::run(&ctx.db_path, &jobs::runner::Options::default())? {
+                    println!("another job runner is already at work on this database");
+                }
+            }
+            command => jobs::cli::run(&mut store, &ctx, &command, json, color)?,
+        },
         Command::Gui {
             all_projects,
             select,
+            job,
         } => {
             let scope = if all_projects {
                 gui::Scope::All
             } else {
                 gui::Scope::Project(ctx.project.clone())
             };
-            gui::run(ctx.db_path.clone(), scope, ctx.project.clone(), select)?
+            let start = match job {
+                Some(id) => gui::Start::Jobs { selected: Some(id) },
+                None => gui::Start::Tasks { selected: select },
+            };
+            gui::run(ctx.db_path.clone(), scope, ctx.project.clone(), start)?
         }
         Command::Mcp | Command::Path | Command::Guide => unreachable!("handled above"),
     }
@@ -670,11 +693,11 @@ impl UpdateArgs {
     }
 }
 
-fn paint_id(id: i64, color: bool) -> String {
+pub(crate) fn paint_id(id: i64, color: bool) -> String {
     fmt::paint(color, fmt::DIM, &format!("#{id}"))
 }
 
-fn print_json<T: Serialize + ?Sized>(value: &T) -> Result<()> {
+pub(crate) fn print_json<T: Serialize + ?Sized>(value: &T) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
 }
@@ -829,7 +852,7 @@ fn dirs_value(flags: &[PathBuf]) -> Vec<String> {
 }
 
 /// Resolves `--workdir`: absolute, canonical when it exists. Blank clears it.
-fn workdir_value(flag: Option<PathBuf>) -> Option<String> {
+pub(crate) fn workdir_value(flag: Option<PathBuf>) -> Option<String> {
     let path = flag?;
     if path.as_os_str().is_empty() {
         return None;
@@ -1170,7 +1193,7 @@ fn delete(
     combine_errors(errors)
 }
 
-fn combine_errors(errors: Vec<String>) -> Result<()> {
+pub(crate) fn combine_errors(errors: Vec<String>) -> Result<()> {
     if errors.is_empty() {
         Ok(())
     } else {
@@ -1486,6 +1509,28 @@ Interrupted work
       Two agents in one directory look alike: if you know you are stopping, run
       `tman break ID --note "quota"` yourself.
 
+Jobs    (commands run in the background; not tasks)
+  tman job add "COMMAND" [--title T] [-p low|normal|high|urgent] [--cwd DIR]
+      Queues it with `sh -c`, in the directory you are in, prints the id and returns
+      at once. It goes on with the window closed. Commands start by priority, two at
+      once (tman job slots N). Record the id: that is how you find it again.
+  tman job show ID [-n N]          # status, progress, the end of its output, history
+  tman job list [--all] [-s active|queued|running|paused|succeeded|failed|cancelled]
+      Listed: what is active, and what ended in the last hour (--all: everything).
+  tman job log ID [-n N]           # the end of its output, 50 lines by default
+  tman job pause ID...             # suspend a running command; a queued job is held back
+  tman job resume ID... / tman job cancel ID...
+  tman job update ID [-p P] [--title T]   # reorder it in the queue, rename it
+  tman job slots [N]               # how many run at once (default 2)
+  tman job clean [--before 7d]     # remove finished jobs and their output
+      A job is its own thing: link it to a task with a note on the task
+      (`tman note TASK "job 17"`). Poll `job show` for a long command instead of
+      running it in the foreground. A command reports progress by writing to
+      $TM_JOB_PROGRESS: `42` or `42%`, `3/10`, or a line of text.
+      The desktop viewer has a Jobs page (tman gui --job ID) with the same
+      actions. Its runner starts by itself when a job is waiting: never run
+      `tman job run` yourself.
+
 Queries
   tman list [--status todo,doing|open|done] [--all] [--deleted] [--tag T] [-a WHO] [-q TEXT]
            [--top | --parent ID] [--all-projects] [-n N] [--flat]
@@ -1493,12 +1538,14 @@ Queries
   tman log                             # recent activity, newest first
   tman log ID                          # one task's history, oldest first
   tman projects                        # per-project counts (* = current)
-  tman gui                             # desktop viewer
+  tman job list                        # background jobs
+  tman gui [--all-projects] [--select ID | --job ID]   # desktop viewer
   tman path                            # db location and current project
 
 Machine output
-  Every command accepts --json. `list`, `log` and multi-id commands print an array,
-  the others an object. Timestamps are RFC 3339 UTC strings.
+  Every command accepts --json. `list`, `log`, `job list` and multi-id commands print
+  an array, the others an object. Timestamps are RFC 3339 UTC strings.
+  `tman job show ID --json` -> {"job":…, "output":"…", "events":[oldest first]}
   WHEN: 2026-12-31 | "2026-12-31 18:00" | 90m | 3h | 2d | 1w | none
   exit codes: 0 ok - 1 not found / invalid - 2 usage
 "#;

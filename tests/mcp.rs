@@ -140,8 +140,29 @@ fn a_client_runs_the_whole_lifecycle_through_the_server() {
     assert_eq!(
         names,
         [
-            "guide", "add", "list", "show", "log", "start", "done", "block", "break", "reopen",
-            "cancel", "note", "claim", "update", "scan", "projects",
+            "guide",
+            "add",
+            "list",
+            "show",
+            "log",
+            "start",
+            "done",
+            "block",
+            "break",
+            "reopen",
+            "cancel",
+            "note",
+            "claim",
+            "update",
+            "scan",
+            "projects",
+            "job_add",
+            "job_list",
+            "job_show",
+            "job_pause",
+            "job_resume",
+            "job_cancel",
+            "job_update",
         ]
     );
 
@@ -292,6 +313,134 @@ fn problems_with_a_call_come_back_as_text_the_caller_can_act_on() {
     assert_eq!(failure(&no_such_task), "error: task #42 not found");
 }
 
+/// Whether a runner holds this database: the same look tman itself takes.
+fn runner_at_work(db: &Path) -> bool {
+    use std::os::fd::AsRawFd as _;
+    let lock = db.with_file_name("tasks.sqlite.lock");
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lock)
+    else {
+        return false;
+    };
+    // SAFETY: flock only takes a shared look at a lock file and lets go.
+    let free = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0;
+    !free
+}
+
+#[test]
+fn jobs_are_queued_followed_and_steered_through_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("tasks.sqlite");
+    let mut server = Server::start(dir.path(), &db);
+    server.request("initialize", json!({ "protocolVersion": "2025-06-18" }));
+
+    // Queued where the agent works, and running as soon as the call returns.
+    let added = server.call(
+        "job_add",
+        json!({ "command": "echo done", "cwd": dir.path(), "actor": "zcode" }),
+    );
+    let job: Value = serde_json::from_str(&text(&added)).unwrap();
+    assert_eq!(job["id"], 1);
+    assert_eq!(job["created_by"], "zcode");
+
+    // Followed until it ends: the end of its output comes with it.
+    let shown = loop {
+        let shown: Value = serde_json::from_str(&text(
+            &server.call("job_show", json!({ "id": 1, "json": true })),
+        ))
+        .unwrap();
+        if shown["job"]["status"] == "succeeded" {
+            break shown;
+        }
+        assert!(runner_at_work(&db), "a runner is at work on it");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert_eq!(shown["output"], "done\n");
+    assert_eq!(shown["job"]["exit_code"], 0);
+    assert_eq!(shown["events"][0]["kind"], "created");
+    assert!(
+        shown["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["new_value"] == "succeeded")
+    );
+
+    let listed = text(&server.call("job_list", json!({ "cwd": dir.path() })));
+    assert!(
+        listed.contains("[x]") && listed.contains("echo done"),
+        "{listed}"
+    );
+
+    // A long one, steered by hand.
+    let slow: Value = serde_json::from_str(&text(&server.call(
+        "job_add",
+        json!({ "command": "sleep 30", "title": "a nap", "priority": "low" }),
+    )))
+    .unwrap();
+    assert_eq!(
+        (
+            slow["id"].as_i64(),
+            slow["title"].as_str(),
+            slow["priority"].as_str()
+        ),
+        (Some(2), Some("a nap"), Some("low"))
+    );
+    loop {
+        let shown: Value = serde_json::from_str(&text(
+            &server.call("job_show", json!({ "id": 2, "json": true })),
+        ))
+        .unwrap();
+        if !shown["job"]["pid"].is_null() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(
+        text(&server.call("job_pause", json!({ "ids": [2] }))),
+        "#2 [|] a nap"
+    );
+    assert_eq!(
+        text(&server.call("job_update", json!({ "id": 2, "priority": "urgent" }))),
+        "#2 [|] a nap"
+    );
+    assert_eq!(
+        text(&server.call("job_resume", json!({ "ids": [2] }))),
+        "#2 [>] a nap"
+    );
+    assert_eq!(
+        text(&server.call("job_cancel", json!({ "ids": [2] }))),
+        "#2 [-] a nap"
+    );
+
+    let missing = server.call("job_pause", json!({ "ids": [99] }));
+    assert_eq!(failure(&missing), "error: job #99 not found");
+    let unknown = server.call("job_cancel", json!({ "id": 2 }));
+    assert!(
+        failure(&unknown)
+            .starts_with("unknown parameter `id`; `job_cancel` takes: ids, actor, json"),
+        "{}",
+        unknown
+    );
+    let typed = server.call("job_show", json!({ "id": "two" }));
+    assert_eq!(failure(&typed), "parameter `id` must be an integer");
+    let empty = server.call("job_resume", json!({ "ids": [] }));
+    assert_eq!(failure(&empty), "parameter `ids` needs at least one id");
+    let bad = server.call("job_update", json!({ "id": 2, "priority": "whenever" }));
+    assert!(failure(&bad).contains("invalid value 'whenever'"), "{bad}");
+
+    // Nothing is left for a runner to do: it goes home, and the test's directory with it.
+    assert!(
+        dir.path().join("tasks.sqlite.lock").exists(),
+        "the runner left its lock file behind, as it should"
+    );
+    while runner_at_work(&db) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 #[test]
 fn broken_input_gets_protocol_errors_and_closing_stdin_ends_the_server() {
     let dir = tempfile::tempdir().unwrap();
@@ -325,7 +474,7 @@ fn broken_input_gets_protocol_errors_and_closing_stdin_ends_the_server() {
     server.send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
     server.send("");
     let reply = server.request("tools/list", json!({}));
-    assert_eq!(reply["result"]["tools"].as_array().unwrap().len(), 16);
+    assert_eq!(reply["result"]["tools"].as_array().unwrap().len(), 23);
 
     // Closing stdin is how a client says goodbye.
     server.stdin = None;

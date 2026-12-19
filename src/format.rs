@@ -3,7 +3,8 @@
 use chrono::{DateTime, Datelike as _, Local};
 use unicode_width::UnicodeWidthStr;
 
-use crate::model::{ChildStats, Event, EventKind, Status, Task};
+use crate::jobs::{Job, JobStatus};
+use crate::model::{ChildStats, Entry, EventKind, HistoryEntry, Priority, Status, Task};
 
 pub const RED: &str = "31";
 pub const GREEN: &str = "32";
@@ -38,9 +39,9 @@ pub fn status_color(status: Status) -> &'static str {
     }
 }
 
-pub fn priority_label(task: &Task) -> &'static str {
-    use crate::model::Priority;
-    match task.priority {
+/// `L` `-` `H` `!`, one column wide.
+pub fn priority_letter(priority: Priority) -> &'static str {
+    match priority {
         Priority::Low => "L",
         Priority::Normal => "-",
         Priority::High => "H",
@@ -48,13 +49,47 @@ pub fn priority_label(task: &Task) -> &'static str {
     }
 }
 
-pub fn priority_color(task: &Task) -> Option<&'static str> {
-    use crate::model::Priority;
-    match task.priority {
+/// `None` for normal and low, which get no highlight.
+pub fn priority_tint(priority: Priority) -> Option<&'static str> {
+    match priority {
         Priority::High => Some(YELLOW),
         Priority::Urgent => Some(RED),
-        _ => None,
+        Priority::Low | Priority::Normal => None,
     }
+}
+
+pub fn priority_label(task: &Task) -> &'static str {
+    priority_letter(task.priority)
+}
+
+pub fn priority_color(task: &Task) -> Option<&'static str> {
+    priority_tint(task.priority)
+}
+
+pub fn job_color(status: JobStatus) -> &'static str {
+    match status {
+        JobStatus::Queued => DIM,
+        JobStatus::Running => CYAN,
+        JobStatus::Paused => YELLOW,
+        JobStatus::Succeeded => GREEN,
+        JobStatus::Failed => RED,
+        JobStatus::Cancelled => DIM,
+    }
+}
+
+/// One-line `#id [mark] title`, for jobs.
+pub fn job_line(color: bool, job: &Job) -> String {
+    let title = if job.status.is_finished() {
+        paint(color, DIM, &job.title)
+    } else {
+        job.title.clone()
+    };
+    format!(
+        "#{} {} {}",
+        paint(color, DIM, &job.id.to_string()),
+        paint(color, job_color(job.status), job.status.symbol()),
+        title
+    )
 }
 
 /// A table cell: plain text plus an optional color applied when printed.
@@ -237,19 +272,25 @@ pub fn task_line(color: bool, task: &Task) -> String {
 }
 
 /// Human description of a history record, e.g. `status: todo → doing`.
-pub fn describe_event(event: &Event) -> String {
-    match event.kind {
+pub fn describe_event(event: &impl HistoryEntry) -> String {
+    let entry = event.entry();
+    describe_entry(&entry)
+}
+
+/// See [`describe_event`], for a record already taken apart.
+pub fn describe_entry(entry: &Entry) -> String {
+    match entry.kind {
         EventKind::Created => "created".to_string(),
         EventKind::Updated => {
-            let field = event.field.as_deref().unwrap_or("field");
+            let field = entry.field.unwrap_or("field");
             format!(
                 "{field}: {} → {}",
-                short(field, event.old_value.as_deref()),
-                short(field, event.new_value.as_deref())
+                short(field, entry.old_value),
+                short(field, entry.new_value)
             )
         }
         EventKind::Note => {
-            let body = event.body.as_deref().unwrap_or("").trim();
+            let body = entry.body.unwrap_or("").trim();
             let first = body.lines().next().unwrap_or("");
             format!("note: {}", truncate(first, 100))
         }
@@ -275,7 +316,7 @@ fn short(field: &str, value: Option<&str>) -> String {
     }
 }
 
-fn truncate(text: &str, max_chars: usize) -> String {
+pub(crate) fn truncate(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.to_string();
     }
@@ -287,6 +328,7 @@ fn truncate(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Event;
 
     #[test]
     fn span_and_relative_time() {

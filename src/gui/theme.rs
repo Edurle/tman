@@ -1,7 +1,8 @@
-//! Color palette for the desktop viewer.
+//! Color palette for the desktop viewer, and the one other font it uses.
 
-use gpui::{Hsla, rgb};
+use gpui::{App, Hsla, SharedString, rgb};
 
+use crate::jobs::JobStatus;
 use crate::model::{Priority, Status};
 
 #[derive(Debug, Clone)]
@@ -25,11 +26,36 @@ pub struct Theme {
     pub cyan: Hsla,
     pub purple: Hsla,
     pub gray: Hsla,
+    /// Family used for commands and their output, when the machine has one.
+    pub mono: Option<SharedString>,
+}
+
+/// Monospace families that read well small, best first. The first one the
+/// machine has is used; with none, commands are shown in the usual font.
+const MONOSPACE: &[&str] = &[
+    "JetBrains Mono",
+    "Fira Code",
+    "Cascadia Code",
+    "DejaVu Sans Mono",
+    "Liberation Mono",
+    "Noto Sans Mono",
+    "Ubuntu Sans Mono",
+    "Source Code Pro",
+    "Menlo",
+    "Monaco",
+];
+
+fn monospace_family(cx: &App) -> Option<SharedString> {
+    let installed = cx.text_system().all_font_names();
+    MONOSPACE
+        .iter()
+        .find(|family| installed.iter().any(|name| name == *family))
+        .map(|family| SharedString::from(*family))
 }
 
 impl Theme {
     /// A dark palette in the spirit of GitHub's dark theme.
-    pub fn dark() -> Theme {
+    pub fn dark(cx: &App) -> Theme {
         Theme {
             bg: rgb(0x0d1117).into(),
             panel: rgb(0x161b22).into(),
@@ -50,6 +76,7 @@ impl Theme {
             cyan: rgb(0x39c5cf).into(),
             purple: rgb(0xbc8cff).into(),
             gray: rgb(0x8b949e).into(),
+            mono: monospace_family(cx),
         }
     }
 
@@ -64,12 +91,29 @@ impl Theme {
         }
     }
 
-    /// `None` for normal and low priorities, which get no highlight.
+    pub fn job(&self, status: JobStatus) -> Hsla {
+        match status {
+            JobStatus::Queued => self.gray,
+            JobStatus::Running => self.cyan,
+            JobStatus::Paused => self.yellow,
+            JobStatus::Succeeded => self.green,
+            JobStatus::Failed => self.red,
+            JobStatus::Cancelled => self.faint,
+        }
+    }
+
+    /// The priority a job or task has, as the accent it gets; `None` for the
+    /// two that get no highlight.
     pub fn priority(&self, priority: Priority) -> Option<Hsla> {
         match priority {
             Priority::High => Some(self.yellow),
             Priority::Urgent => Some(self.red),
             Priority::Low | Priority::Normal => None,
         }
+    }
+
+    /// What dims the window behind an overlay.
+    pub fn veil(&self) -> Hsla {
+        self.bg.opacity(0.8)
     }
 }

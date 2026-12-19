@@ -36,13 +36,14 @@ write takes `actor`, your name. `json: true` switches a tool to JSON output.";
 /// What the `guide` tool adds to the command-line guide.
 const THROUGH_MCP: &str = "Through MCP  (`tman mcp`: the commands above, as tools)
   Tools: {names}.
-  The tools that depend on where you are (add, list, log, scan, projects) take
-  `cwd`, the directory you are working in, absolute. It decides the project as
-  your shell would there.
+  The tools that depend on where you are (add, list, log, scan, projects,
+  job_add, job_list) take `cwd`, the directory you are working in, absolute. It
+  decides the project as your shell would there.
   Every write takes `actor` (your name); without it you are $TM_ACTOR.
   ids, tags and ignore are arrays; `json: true` returns JSON; add returns its
   task as JSON.
-  Projects' directories, move, delete and restore stay on the command line.";
+  Projects' directories, move, delete and restore stay on the command line, as
+  do `tman job slots` and `tman job clean`.";
 
 /// Reads JSON-RPC messages from stdin until it closes, one per line, and
 /// writes the answers to stdout. Nothing else may touch either stream.
@@ -574,6 +575,20 @@ struct Tool {
     command: fn(&Params) -> Result<Args, String>,
 }
 
+/// The command builder of a job command that takes ids: `tman job pause 3 4`.
+macro_rules! job_ids_command {
+    ($command:literal) => {
+        |p: &Params| {
+            let mut args = Args::new("job");
+            args.push($command);
+            for id in p.required_integers("ids")? {
+                args.positional(id);
+            }
+            Ok(args)
+        }
+    };
+}
+
 /// The command builder of a status command: the ids, and an optional note.
 macro_rules! status_command {
     ($command:literal) => {
@@ -972,6 +987,150 @@ static TOOLS: &[Tool] = &[
         answer: None,
         command: |_| Ok(Args::new("projects")),
     },
+    Tool {
+        name: "job_add",
+        description: "Queue a shell command to run in the background and return the job as JSON. It runs with `sh -c` in `cwd` once a slot is free, higher priorities first, and goes on after the call returns: use it for anything long, such as a test suite, a build or an export. Follow it with `job_show`, which gives its status, progress and the end of its output.",
+        parameters: &[
+            Parameter::required(
+                "command",
+                Kind::Text,
+                "The command line, as typed into a shell.",
+            ),
+            Parameter::new(
+                "title",
+                Kind::Text,
+                "A short name for the job; default: the command.",
+            ),
+            Parameter::new(
+                "priority",
+                Kind::Choice(&["low", "normal", "high", "urgent"]),
+                "Default: normal. Higher goes first.",
+            ),
+            CWD,
+            PROJECT,
+            ACTOR,
+        ],
+        answer: None,
+        command: |p| {
+            let mut args = Args::new("job");
+            args.push("add");
+            args.option("--title", p.text("title")?);
+            args.option("-p", p.text("priority")?);
+            // The command line prints only the id; a tool caller wants the job.
+            args.push("--json");
+            args.positional(p.required_text("command")?);
+            Ok(args)
+        },
+    },
+    Tool {
+        name: "job_list",
+        description: "Background jobs: the active ones and those finished in the last hour, of the project `cwd` means unless told otherwise.",
+        parameters: &[
+            Parameter::new(
+                "status",
+                Kind::Text,
+                "Only these statuses, comma separated: queued, running, paused, succeeded, failed, cancelled, or active for the first three.",
+            ),
+            Parameter::new("all", Kind::Flag, "Finished jobs too, however long ago."),
+            Parameter::new(
+                "all_projects",
+                Kind::Flag,
+                "Every project, not just the one `cwd` means.",
+            ),
+            Parameter::new("limit", Kind::Integer, "At most this many jobs."),
+            CWD,
+            PROJECT,
+            JSON,
+        ],
+        answer: None,
+        command: |p| {
+            let mut args = Args::new("job");
+            args.push("list");
+            args.option("--status", p.text("status")?);
+            args.flag("--all", p.flag("all")?);
+            args.flag("--all-projects", p.flag("all_projects")?);
+            args.option("-n", p.integer("limit")?);
+            Ok(args)
+        },
+    },
+    Tool {
+        name: "job_show",
+        description: "One job: its status, progress, the end of its output and its history, oldest first. Poll it to follow a running job until it ends.",
+        parameters: &[
+            Parameter::required("id", Kind::Integer, "The job's id."),
+            Parameter::new(
+                "lines",
+                Kind::Integer,
+                "How many lines of output to include; 20 by default.",
+            ),
+            JSON,
+        ],
+        answer: None,
+        command: |p| {
+            let mut args = Args::new("job");
+            args.push("show");
+            args.option("-n", p.integer("lines")?);
+            args.positional(p.required_integer("id")?);
+            Ok(args)
+        },
+    },
+    Tool {
+        name: "job_pause",
+        description: "Suspend a running command, or hold a queued job back. A paused job gives up its slot, so the queue moves on without it.",
+        parameters: &[
+            Parameter::required("ids", Kind::Integers, "The jobs' ids."),
+            ACTOR,
+            JSON,
+        ],
+        answer: None,
+        command: job_ids_command!("pause"),
+    },
+    Tool {
+        name: "job_resume",
+        description: "Continue a suspended command, or release a held job back into the queue.",
+        parameters: &[
+            Parameter::required("ids", Kind::Integers, "The jobs' ids."),
+            ACTOR,
+            JSON,
+        ],
+        answer: None,
+        command: job_ids_command!("resume"),
+    },
+    Tool {
+        name: "job_cancel",
+        description: "Stop jobs: a running command is asked to end, and killed if it does not.",
+        parameters: &[
+            Parameter::required("ids", Kind::Integers, "The jobs' ids."),
+            ACTOR,
+            JSON,
+        ],
+        answer: None,
+        command: job_ids_command!("cancel"),
+    },
+    Tool {
+        name: "job_update",
+        description: "Change a job's title, or its priority, which is its place in the queue.",
+        parameters: &[
+            Parameter::required("id", Kind::Integer, "The job's id."),
+            Parameter::new("title", Kind::Text, "New name."),
+            Parameter::new(
+                "priority",
+                Kind::Choice(&["low", "normal", "high", "urgent"]),
+                "New priority.",
+            ),
+            ACTOR,
+            JSON,
+        ],
+        answer: None,
+        command: |p| {
+            let mut args = Args::new("job");
+            args.push("update");
+            args.option("--title", p.text("title")?);
+            args.option("-p", p.text("priority")?);
+            args.positional(p.required_integer("id")?);
+            Ok(args)
+        },
+    },
 ];
 
 /// The command-line guide, plus what changes when it is reached as a tool.
@@ -1053,12 +1212,30 @@ mod tests {
                 .map(|tool| tool.name)
                 .collect()
         };
-        assert_eq!(with(&CWD), ["add", "list", "log", "scan", "projects"]);
+        assert_eq!(
+            with(&CWD),
+            [
+                "add", "list", "log", "scan", "projects", "job_add", "job_list"
+            ]
+        );
         assert_eq!(
             with(&ACTOR),
             [
-                "add", "start", "done", "block", "break", "reopen", "cancel", "note", "claim",
+                "add",
+                "start",
+                "done",
+                "block",
+                "break",
+                "reopen",
+                "cancel",
+                "note",
+                "claim",
                 "update",
+                "job_add",
+                "job_pause",
+                "job_resume",
+                "job_cancel",
+                "job_update",
             ]
         );
     }
