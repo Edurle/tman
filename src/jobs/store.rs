@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, Row, types::Value as DbValue};
+use serde::Serialize;
 
 use super::{Job, JobEvent, JobStatus, Progress};
 use crate::model::{EventKind, Priority, now};
@@ -72,6 +73,16 @@ pub struct NewJob {
     pub actor: String,
 }
 
+/// A job as just queued: the job, and where it stands in the queue.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct QueuedJob {
+    /// How many queued jobs will start before this one, as things stand:
+    /// those of a higher priority, and the older ones of its own priority.
+    pub ahead: usize,
+    #[serde(flatten)]
+    pub job: Job,
+}
+
 /// A partial edit of a job's fields. Its status changes through pause, resume
 /// and cancel instead.
 #[derive(Debug, Clone, Default)]
@@ -131,8 +142,9 @@ pub fn transition(from: JobStatus, to: JobStatus) -> Result<()> {
 }
 
 impl Store {
-    /// Queues a job. It is started by the runner, when its turn comes.
-    pub fn job_insert(&mut self, input: NewJob) -> Result<Job> {
+    /// Queues a job, and tells how many are ahead of it in the queue as it
+    /// then stands.
+    pub fn job_queue(&mut self, input: NewJob) -> Result<QueuedJob> {
         let command = input.command.trim();
         if command.is_empty() {
             bail!("job command must not be empty");
@@ -170,8 +182,27 @@ impl Store {
         )?;
         let job =
             get_job(&tx, id)?.ok_or_else(|| anyhow::anyhow!("job #{id} vanished after insert"))?;
+        // The same order the runner claims by: the count is taken in the
+        // transaction that queued the job, so nothing slipped in between.
+        let ahead = tx.query_row(
+            "SELECT COUNT(*) FROM jobs
+             WHERE status = 'queued'
+               AND (priority > ?1 OR (priority = ?1 AND id < ?2))",
+            rusqlite::params![job.priority.level(), job.id],
+            |row| row.get::<_, i64>(0),
+        )?;
         tx.commit()?;
-        Ok(job)
+        Ok(QueuedJob {
+            ahead: usize::try_from(ahead)?,
+            job,
+        })
+    }
+
+    /// Queues a job and gives it back, for tests that set the queue up by
+    /// hand and have no use for where it stands in it.
+    #[cfg(test)]
+    pub(crate) fn job_insert(&mut self, input: NewJob) -> Result<Job> {
+        self.job_queue(input).map(|queued| queued.job)
     }
 
     /// Fetches a job by id. Unknown ids give `None`.
@@ -1112,6 +1143,46 @@ mod tests {
                 .title,
             "renamed"
         );
+    }
+
+    #[test]
+    fn queueing_tells_how_many_jobs_are_ahead() {
+        let (_dir, mut store) = open();
+        let queue = |store: &mut Store, command: &str, priority: Priority| {
+            store.job_queue(new_job(command, priority)).unwrap().ahead
+        };
+        // The older ones of the same priority are ahead.
+        assert_eq!(queue(&mut store, "a", Priority::Normal), 0);
+        assert_eq!(queue(&mut store, "b", Priority::Normal), 1);
+        // A higher priority goes before them.
+        assert_eq!(queue(&mut store, "c", Priority::Urgent), 0);
+        assert_eq!(
+            queue(&mut store, "d", Priority::Normal),
+            3,
+            "the urgent one, and the two older of its own priority"
+        );
+
+        // What is running holds a slot; it is not ahead of anything.
+        let (first, second) = (start_next(&mut store, 100), start_next(&mut store, 101));
+        assert_eq!((first.title.as_str(), second.title.as_str()), ("c", "a"));
+        assert_eq!(
+            queue(&mut store, "e", Priority::Normal),
+            2,
+            "b and d are left"
+        );
+        assert_eq!(queue(&mut store, "f", Priority::Low), 3, "b, d and e");
+        // Held back while it waits: it is not ahead of what comes after it.
+        let held = store
+            .job_queue(new_job("held", Priority::Normal))
+            .unwrap()
+            .job;
+        store.job_pause(held.id, "t").unwrap();
+        assert_eq!(queue(&mut store, "g", Priority::Low), 4, "b, d, e and f");
+
+        // The job comes back as it would from job_insert.
+        let queued = store.job_queue(new_job("h", Priority::High)).unwrap();
+        assert_eq!(queued.ahead, 0);
+        assert_eq!(queued.job, store.job_get(queued.job.id).unwrap().unwrap());
     }
 
     #[test]

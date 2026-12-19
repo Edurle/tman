@@ -989,7 +989,7 @@ static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "job_add",
-        description: "Queue a shell command to run in the background and return the job as JSON. It runs with `sh -c` in `cwd` once a slot is free, higher priorities first, and goes on after the call returns: use it for anything long, such as a test suite, a build or an export. Follow it with `job_show`, which gives its status, progress and the end of its output.",
+        description: "Queue a shell command to run in the background and return the job as JSON, with `ahead`: how many queued jobs will start before it. It runs with `sh -c` in `cwd` once a slot is free, higher priorities first, and goes on after the call returns: use it for anything long, such as a test suite, a build or an export. Follow it with `job_show`, which gives its status, progress and the end of its output.",
         parameters: &[
             Parameter::required(
                 "command",

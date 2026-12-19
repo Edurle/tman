@@ -325,6 +325,38 @@ fn pause_resume_and_cancel_reach_the_process() {
 }
 
 #[test]
+fn queueing_says_how_many_jobs_are_ahead() {
+    let f = Fixture::new();
+    assert_eq!(f.ok(&["job", "slots", "1"]), "1");
+    // The first holds the only slot, so every job after it waits in the queue.
+    let holder = f.add("sleep 30");
+    f.running(holder);
+    let first = f.json(&["job", "add", "sleep 0.1"]);
+    assert_eq!(
+        (
+            first["id"].as_i64(),
+            first["status"].as_str(),
+            first["ahead"].as_u64(),
+        ),
+        (Some(2), Some("queued"), Some(0)),
+        "{first}"
+    );
+    assert_eq!(f.json(&["job", "add", "sleep 0.1"])["ahead"], 1);
+    // A higher priority goes before what is already waiting.
+    assert_eq!(
+        f.json(&["job", "add", "sleep 0.1", "-p", "urgent"])["ahead"],
+        0
+    );
+    assert_eq!(
+        f.json(&["job", "add", "sleep 0.1"])["ahead"],
+        3,
+        "the urgent one, and the two older of its own priority"
+    );
+    // Without --json the command still prints only the id.
+    assert_eq!(f.ok(&["job", "add", "sleep 0.1"]), "6");
+}
+
+#[test]
 fn priorities_decide_who_goes_first() {
     let f = Fixture::new();
     assert_eq!(f.ok(&["job", "slots", "1"]), "1");

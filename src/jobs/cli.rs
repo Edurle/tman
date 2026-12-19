@@ -168,7 +168,7 @@ pub fn run(
                     .ok()
                     .map(|dir| dir.to_string_lossy().into_owned()),
             };
-            let job = store.job_insert(NewJob {
+            let queued = store.job_queue(NewJob {
                 project: ctx.project.clone(),
                 title: title.clone().unwrap_or_default(),
                 command: command.clone(),
@@ -178,10 +178,11 @@ pub fn run(
             })?;
             runner::ensure_for(store, db_path)?;
             if json {
-                print_json(&job)?;
+                // The job, and how many are ahead of it in the queue.
+                print_json(&queued)?;
             } else {
                 // Bare id, so `id=$(tman job add ...)` works.
-                println!("{}", job.id);
+                println!("{}", queued.job.id);
             }
         }
         JobCommand::List(args) => list(store, ctx, args, json, color)?,

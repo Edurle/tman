@@ -1514,6 +1514,7 @@ Jobs    (commands run in the background; not tasks)
       Queues it with `sh -c`, in the directory you are in, prints the id and returns
       at once. It goes on with the window closed. Commands start by priority, two at
       once (tman job slots N). Record the id: that is how you find it again.
+      With --json it prints the job, and `ahead`: how many queued jobs start first.
   tman job show ID [-n N]          # status, progress, the end of its output, history
   tman job list [--all] [-s active|queued|running|paused|succeeded|failed|cancelled]
       Listed: what is active, and what ended in the last hour (--all: everything).

@@ -137,6 +137,7 @@ tman scan --after 30m          # 这一轮用 30 分钟阈值
 ```bash
 tman job add "cargo test" -p high                # → 1，只打印 id
 tman job add "npm run build" --title "站点构建"   # → 2
+tman job add "cargo build" --json                # 任务本身，加上 ahead：排在它前面、会先启动的任务数
 tman job list
 tman job show 1              # 状态、进度、输出的末尾、历史
 tman job log 1 -n 20         # 输出的最后 20 行
@@ -159,6 +160,7 @@ tman job clean               # 删掉一周前结束的任务和它们的输出
 
 - **怎么跑**：命令交给 `sh -c`，在当前目录执行（`--cwd DIR` 另指），自成一组进程。暂停是给整组发 `SIGSTOP`，恢复发 `SIGCONT`；取消先发 `SIGTERM`，5 秒还不退再发 `SIGKILL`。被信号结束的退出码记成 128 + 信号编号。
 - **顺序**：先按优先级（`-p low|normal|high|urgent`），同级先来先跑；默认同时跑 2 个，暂停的任务不占名额。
+- **排队位置**：`--json` 的输出里除了任务本身，还有 `ahead`，是排在它前面、会先启动的任务数（按上面的顺序算，正在跑的不算）；MCP 的 `job_add` 用的就是 `--json`，直接能拿到。不加 `--json` 时只打印 id。
 - **进度**：命令往 `$TM_JOB_PROGRESS` 指的文件写一行就行：`42` 或 `42%` 是百分比，`3/10` 是步数，别的算一行文字。`tman job show`、`tman job list` 和桌面查看器里都能看到。
 
   ```sh
